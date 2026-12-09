@@ -71,6 +71,12 @@ Example: (swank-sym \"EVAL-AND-GRAB-OUTPUT\") => SWANK:EVAL-AND-GRAB-OUTPUT"
 (defvar *swank-connected* nil
   "Connection flag — T when connected to a Swank server.")
 
+(defvar *swank-host* nil
+  "Host the current Swank connection names, for status and its readers.")
+
+(defvar *swank-port* nil
+  "Port the current Swank connection names, for status and its readers.")
+
 (defvar *swank-reader-thread* nil
   "Background thread that reads incoming Swank messages.")
 
@@ -162,48 +168,85 @@ Example: (swank-sym \"EVAL-AND-GRAB-OUTPUT\") => SWANK:EVAL-AND-GRAB-OUTPUT"
 ;;; Connection Management
 ;;; ============================================================
 
-(defun swank-connect (&key (host "127.0.0.1") (port (cl-tron-mcp/config:get-config :swank-port)) (timeout 10))
+(defun optional-argument (value fallback)
+  "VALUE when it is a non-empty string, else FALLBACK.
+
+An MCP client that leaves an optional property out does not call the handler
+without that keyword: the schema-driven handler binds it to NIL.  A NIL then
+reaches this layer as an explicit argument and bypasses the &key default, so
+`swank_eval` answered a perfect call with INVALID_PACKAGE_PARAMETER, and
+`swank_connect` without a port handed usocket a NIL and got an address type
+error, because the package and the port were simply not spelled.  Empty
+strings mean the same omission.  The defaults are part of the tool contract,
+so they are applied here rather than at every call site."
+  (if (and value (stringp value) (plusp (length value)))
+      value
+      fallback))
+
+(defun swank-connection-stale-p ()
+  "True when a socket is held but its reader thread is not alive.
+
+That is the state an image leaves behind when it dies under the connection: the
+reader takes the EOF and exits while *SWANK-CONNECTED* and *SWANK-SOCKET* still
+name the dead socket.  A plain reconnect then answers SWANK_ALREADY_CONNECTED
+while every later call times out, so `make swank-stop` followed by `make swank`
+looks like a broken image on the same port.  Reading the reader thread rather
+than the flags is what tells the two apart."
+  (bordeaux-threads:with-lock-held (*connection-lock*)
+    (let ((reader *swank-reader-thread*))
+      (and *swank-socket*
+           (not (and reader (bordeaux-threads:thread-alive-p reader)))))))
+
+(defun swank-connect (&key (host "127.0.0.1") (port nil) (timeout 10))
   "Connect to a running SBCL with Swank loaded.
 On the SBCL side: (ql:quickload :swank) (swank:create-server :port 4005)
 
 Returns: Connection status plist or error."
-  (bordeaux-threads:with-lock-held (*connection-lock*)
-    (when (and *swank-connected* *swank-socket*)
-      (return-from swank-connect
-        (cl-tron-mcp/resources:make-error "SWANK_ALREADY_CONNECTED")))
-    (handler-case
-        (let ((socket (usocket:socket-connect host port :timeout timeout
-                                                        :element-type '(unsigned-byte 8))))
-          (setf *swank-socket* socket
-                *swank-io* (usocket:socket-stream socket)
-                *swank-connected* t
-                *swank-running* t
-                *last-activity-time* (get-unix-time)
-                *reconnect-attempt-count* 0)
-          ;; Start reader, event processor, and heartbeat threads.
-          ;; These are defined in swank-rpc.lisp and swank-events.lisp,
-          ;; which are loaded after this file — safe due to late binding.
-          (setf *swank-reader-thread*
-                (bordeaux-threads:make-thread
-                 #'swank-reader-loop
-                 :name "swank-reader"))
-          (setf *event-processor-running* t
-                *event-processor-thread*
-                (bordeaux-threads:make-thread
-                 #'swank-event-processor
-                 :name "swank-event-processor"))
-          (setf *heartbeat-running* t
-                *heartbeat-thread*
-                (bordeaux-threads:make-thread
-                 #'heartbeat-loop
-                 :name "swank-heartbeat"))
-          (log-info (format nil "Connected to Swank at ~a:~a" host port))
-          (list :success t
-                :host host :port port
-                :message (format nil "Connected to Swank at ~a:~a" host port)))
-      (error (e)
-        (cl-tron-mcp/resources:make-error "SWANK_CONNECTION_FAILED"
-                                     :details (list :error (princ-to-string e)))))))
+  ;; A socket whose reader is gone cannot serve anything; recycle it here so one
+  ;; SWANK-CONNECT recovers from an image replaced on the same port.
+  (when (swank-connection-stale-p)
+    (swank-disconnect))
+  (let ((host (optional-argument host "127.0.0.1"))
+        (port (or port (cl-tron-mcp/config:get-config :swank-port) 4005)))
+    (bordeaux-threads:with-lock-held (*connection-lock*)
+      (when (and *swank-connected* *swank-socket*)
+        (return-from swank-connect
+          (cl-tron-mcp/resources:make-error "SWANK_ALREADY_CONNECTED")))
+      (handler-case
+          (let ((socket (usocket:socket-connect host port :timeout timeout
+                                                          :element-type '(unsigned-byte 8))))
+            (setf *swank-socket* socket
+                  *swank-io* (usocket:socket-stream socket)
+                  *swank-connected* t
+                  *swank-host* host
+                  *swank-port* port
+                  *swank-running* t
+                  *last-activity-time* (get-unix-time)
+                  *reconnect-attempt-count* 0)
+            ;; Start reader, event processor, and heartbeat threads.
+            ;; These are defined in swank-rpc.lisp and swank-events.lisp,
+            ;; which are loaded after this file — safe due to late binding.
+            (setf *swank-reader-thread*
+                  (bordeaux-threads:make-thread
+                   #'swank-reader-loop
+                   :name "swank-reader"))
+            (setf *event-processor-running* t
+                  *event-processor-thread*
+                  (bordeaux-threads:make-thread
+                   #'swank-event-processor
+                   :name "swank-event-processor"))
+            (setf *heartbeat-running* t
+                  *heartbeat-thread*
+                  (bordeaux-threads:make-thread
+                   #'heartbeat-loop
+                   :name "swank-heartbeat"))
+            (log-info (format nil "Connected to Swank at ~a:~a" host port))
+            (list :success t
+                  :host host :port port
+                  :message (format nil "Connected to Swank at ~a:~a" host port)))
+        (error (e)
+          (cl-tron-mcp/resources:make-error "SWANK_CONNECTION_FAILED"
+                                       :details (list :error (princ-to-string e))))))))
 
 (defun swank-disconnect ()
   "Disconnect from the Swank server and stop all background threads."
@@ -227,6 +270,8 @@ Returns: Connection status plist or error."
     (setf *swank-socket* nil
           *swank-io* nil
           *swank-connected* nil
+          *swank-host* nil
+          *swank-port* nil
           *swank-reader-thread* nil
           *event-processor-thread* nil
           *heartbeat-thread* nil
@@ -252,6 +297,8 @@ Returns: Connection status plist or error."
                                       (bordeaux-threads:thread-alive-p *event-processor-thread*))
           :heartbeat-alive (and *heartbeat-thread*
                                 (bordeaux-threads:thread-alive-p *heartbeat-thread*))
+          :host *swank-host*
+          :port *swank-port*
           :last-activity *last-activity-time*)))
 
 ;;; ============================================================

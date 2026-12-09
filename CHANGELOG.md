@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `src/swank/swank-connection.lisp`: an omitted optional argument arrived as an explicit `NIL` from the schema-driven handler and bypassed the `&key` default, so `swank_eval` without `package` failed with `INVALID_PACKAGE_PARAMETER`, `swank_compile` without `filename` failed with `INVALID_FILENAME_PARAMETER`, and `swank_connect` without a port handed usocket a `NIL`. `optional-argument` now applies the documented defaults once
+- `src/swank/swank-connection.lisp`: `swank_connect` recycles a socket whose reader thread has died — the state `make swank-stop` followed by `make swank` leaves behind — instead of answering `SWANK_ALREADY_CONNECTED` while every later call times out. `swank_status` now also reports the connection's `host` and `port`
+- `src/tools/unified-tools.lisp`: `repl_connect` adopts a live `swank_connect` connection instead of refusing it, and `repl_*` reads the Swank connection as the source of truth, so `repl_eval` no longer answers `REPL_NOT_CONNECTED` while `repl_connect` answers `SWANK_ALREADY_CONNECTED`
 - `src/security/approval.lisp`: whitelist patterns were stored but never matched — `whitelist-check` always returned the global enable flag
 - `cl-tron-mcp.asd`: added missing `:flexi-streams` dependency
 - `src/sbcl/eval.lisp`: `timeout` parameter was accepted but silently ignored

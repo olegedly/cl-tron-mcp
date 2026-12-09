@@ -50,8 +50,14 @@ Includes hints for starting Swank and connecting."
      (repl-connect :type :swank :port 4005)
 
    Returns: Connection status with :type :swank"
-  (when *repl-connected*
-    (return-from repl-connect (make-already-connected-error)))
+  (when (repl-connected-p)
+    (unless *repl-type*
+      (setq *repl-type* :swank
+            *repl-host* host
+            *repl-port* port))
+    (return-from repl-connect
+      (list :success t :message "Already connected to Swank; repl tools share that connection."
+            :type :swank :connected t :host *repl-host* :port *repl-port*)))
 
   (when (eq type :nrepl)
     (return-from repl-connect
@@ -63,12 +69,29 @@ Includes hints for starting Swank and connecting."
     (cond
       ((eq actual-type :swank)
        (let ((result (swank-connect :host host :port port)))
-         (when (getf result :success)
-           (setq *repl-connected* t
-                 *repl-type* :swank
-                 *repl-port* port
-                 *repl-host* host))
-         (list* result (list :type :swank))))
+         (cond
+           ((getf result :success)
+            (setq *repl-connected* t
+                  *repl-type* :swank
+                  *repl-port* (or (getf result :port) port)
+                  *repl-host* (or (getf result :host) host))
+            (list* result (list :type :swank)))
+           ;; SWANK-CONNECT and REPL-CONNECT own one socket, and REPL-CONNECT
+           ;; used to refuse here whenever SWANK-CONNECT had already attached
+           ;; it. That refusal plus every repl_* call's own "not connected"
+           ;; answer was the wedge: two tools contradicting each other about a
+           ;; connection that plainly exists. Adopting the live connection
+           ;; makes the two spellings idempotent and lets swank_connect alone
+           ;; switch the whole repl_* family on.
+           ((equal (getf result :code) "SWANK_ALREADY_CONNECTED")
+            (setq *repl-connected* t
+                  *repl-type* :swank
+                  *repl-port* (or (getf result :port) port)
+                  *repl-host* (or (getf result :host) host))
+            (list :success t :type :swank :connected t
+                  :message "Swank was already connected; the repl tools now share it."))
+           (t
+            (list* result (list :type :swank))))))
 
       (t
        (cl-tron-mcp/resources:make-error-with-hint "REPL_DETECTION_FAILED"
@@ -86,23 +109,41 @@ slot on :spawn-style servers)."
     (error () nil)))
 
 (defun repl-disconnect ()
-  "Disconnect from the current REPL."
-  (when *repl-connected*
-    (swank-disconnect)
-    (setq *repl-connected* nil
-          *repl-type* nil))
+  "Disconnect the REPL, and the one Swank socket under it."
+  (when (repl-connected-p)
+    (swank-disconnect))
+  (setq *repl-connected* nil
+        *repl-type* nil
+        *repl-host* nil
+        *repl-port* nil)
   (list :success t :message "Disconnected from REPL"))
 
 (defun repl-connected-p ()
-  "Return T if currently connected to a REPL."
-  (and *repl-connected* t))
+  "Return T when a REPL is usable.
+
+SWANK-CONNECT attaches the one socket this process has, so a live Swank
+connection is a live REPL even when REPL-CONNECT was never called. Reading
+the higher-level flag alone made repl_eval answer REPL_NOT_CONNECTED while
+repl_connect answered SWANK_ALREADY_CONNECTED — the wedge the support code
+below describes. The Swank connection is the source of truth; the flag is
+just what REPL-CONNECT remembers about the host and port."
+  (and (or *repl-connected*
+           (cl-tron-mcp/swank:swank-connected-p))
+       t))
 
 (defun repl-status ()
-  "Get the current REPL connection status."
-  (list :connected *repl-connected*
-        :type *repl-type*
-        :host *repl-host*
-        :port *repl-port*))
+  "Get the current REPL connection status.
+
+The swank connection knows the host and port it actually attached, so read
+them from there when REPL-CONNECT was never the tool that attached."
+  (let* ((connected (repl-connected-p))
+         (swank (and connected
+                     (cl-tron-mcp/swank:swank-connected-p)
+                     (cl-tron-mcp/swank:swank-status))))
+    (list :connected connected
+          :type (or *repl-type* (and connected :swank))
+          :host (or *repl-host* (getf swank :host))
+          :port (or *repl-port* (getf swank :port)))))
 
 ;;; ============================================================
 ;;; Unified Evaluation
@@ -120,7 +161,7 @@ slot on :spawn-style servers)."
     (return-from repl-eval
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_CODE_PARAMETER"
                                              :details (list :tool "repl_eval"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-eval (make-not-connected-error)))
 
   (let ((result (mcp-swank-eval :code code :package package)))
@@ -134,7 +175,7 @@ slot on :spawn-style servers)."
     (return-from repl-compile
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_CODE_PARAMETER"
                                              :details (list :tool "repl_compile"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-compile (make-not-connected-error)))
 
   (mcp-swank-compile :code code :package package :filename filename))
@@ -145,19 +186,19 @@ slot on :spawn-style servers)."
 
 (defun repl-threads ()
   "List all threads in the connected SBCL."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-threads (make-not-connected-error)))
   (mcp-swank-threads))
 
 (defun repl-abort (&key thread)
   "Abort a thread or interrupt evaluation."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-abort (make-not-connected-error)))
   (mcp-swank-abort :thread-id thread))
 
 (defun repl-backtrace ()
   "Get the current backtrace."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-backtrace (make-not-connected-error)))
   (mcp-swank-backtrace))
 
@@ -167,7 +208,7 @@ slot on :spawn-style servers)."
     (return-from repl-inspect
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_EXPRESSION_PARAMETER"
                                              :details (list :tool "repl_inspect"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-inspect (make-not-connected-error)))
   (mcp-swank-inspect :expression expression))
 
@@ -177,7 +218,7 @@ slot on :spawn-style servers)."
     (return-from repl-describe
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_SYMBOL_PARAMETER"
                                              :details (list :tool "repl_describe"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-describe (make-not-connected-error)))
   (mcp-swank-describe :expression symbol))
 
@@ -187,7 +228,7 @@ slot on :spawn-style servers)."
     (return-from repl-completions
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_PREFIX_PARAMETER"
                                              :details (list :tool "repl_completions"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-completions (make-not-connected-error)))
   (mcp-swank-completions :prefix prefix :package package))
 
@@ -197,7 +238,7 @@ slot on :spawn-style servers)."
     (return-from repl-doc
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_SYMBOL_PARAMETER"
                                              :details (list :tool "repl_doc"))))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-doc (make-not-connected-error)))
   (mcp-swank-autodoc :symbol symbol))
 
@@ -209,45 +250,45 @@ slot on :spawn-style servers)."
   "Get local variables for a frame.
 THREAD defaults to NIL; the swank layer then targets the thread suspended
 in the debugger, the only thread where frame locals exist (FD-009 bug #9)."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-frame-locals (make-not-connected-error)))
   (mcp-swank-frame-locals :frame frame :thread thread))
 
 (defun repl-step (&key frame)
   "Step into next expression in FRAME."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-step (make-not-connected-error)))
   (swank-step :frame frame))
 
 (defun repl-next (&key frame)
   "Step over next expression in FRAME."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-next (make-not-connected-error)))
   (swank-next :frame frame))
 
 (defun repl-out (&key frame)
   "Step out of current frame."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-out (make-not-connected-error)))
   (swank-out :frame frame))
 
 (defun repl-continue ()
   "Continue execution from debugger."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-continue (make-not-connected-error)))
   (swank-continue))
 
 (defun repl-get-restarts (&key frame)
   "Get available restarts for current debugger state."
   (declare (ignore frame))
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-get-restarts (make-not-connected-error)))
   (swank-get-restarts))
 
 (defun repl-invoke-restart (&key restart_index)
   "Invoke the Nth restart (0-based index: 0 = the first/CONTINUE restart in
 the debugger's restart list, matching the order shown in the :debug payload)."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-invoke-restart (make-not-connected-error)))
   (swank-invoke-restart :restart_index restart_index))
 
@@ -257,25 +298,25 @@ the debugger's restart list, matching the order shown in the :debug payload)."
 
 (defun repl-set-breakpoint (&key function condition hit-count thread)
   "Set a breakpoint on FUNCTION."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-set-breakpoint (make-not-connected-error)))
   (mcp-swank-set-breakpoint :function function :condition condition :hit-count hit-count :thread thread))
 
 (defun repl-remove-breakpoint (&key breakpoint-id)
   "Remove breakpoint by ID."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-remove-breakpoint (make-not-connected-error)))
   (mcp-swank-remove-breakpoint :breakpoint-id breakpoint-id))
 
 (defun repl-list-breakpoints ()
   "List all breakpoints."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-list-breakpoints (make-not-connected-error)))
   (mcp-swank-list-breakpoints))
 
 (defun repl-toggle-breakpoint (&key breakpoint-id)
   "Toggle breakpoint enabled state."
-  (unless *repl-connected*
+  (unless (repl-connected-p)
     (return-from repl-toggle-breakpoint (make-not-connected-error)))
   (mcp-swank-toggle-breakpoint :breakpoint-id breakpoint-id))
 

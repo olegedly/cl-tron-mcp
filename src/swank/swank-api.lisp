@@ -17,12 +17,8 @@
     (return-from swank-eval
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_CODE_PARAMETER"
                                              :details (list :function "swank-eval"))))
-  (unless (and package (stringp package) (plusp (length package)))
-    (return-from swank-eval
-      (cl-tron-mcp/resources:make-error-with-hint "INVALID_PACKAGE_PARAMETER"
-                                             :details (list :function "swank-eval"))))
   (send-request `(,(swank-sym "EVAL-AND-GRAB-OUTPUT") ,code)
-                :package package :thread t))
+                :package (optional-argument package "CL-USER") :thread t))
 
 (defun swank-compile (&key code (package "CL-USER") (filename "repl"))
   "Compile Lisp code string via Swank (swank:compile-string-for-emacs)."
@@ -30,16 +26,10 @@
     (return-from swank-compile
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_CODE_PARAMETER"
                                              :details (list :function "swank-compile"))))
-  (unless (and package (stringp package) (plusp (length package)))
-    (return-from swank-compile
-      (cl-tron-mcp/resources:make-error-with-hint "INVALID_PACKAGE_PARAMETER"
-                                             :details (list :function "swank-compile"))))
-  (unless (and filename (stringp filename) (plusp (length filename)))
-    (return-from swank-compile
-      (cl-tron-mcp/resources:make-error-with-hint "INVALID_FILENAME_PARAMETER"
-                                             :details (list :function "swank-compile"))))
-  (send-request `(,(swank-sym "COMPILE-STRING-FOR-EMACS") ,code ,filename nil ,filename nil)
-                :package package :thread t))
+  (let ((package (optional-argument package "CL-USER"))
+        (filename (optional-argument filename "repl")))
+    (send-request `(,(swank-sym "COMPILE-STRING-FOR-EMACS") ,code ,filename nil ,filename nil)
+                  :package package :thread t)))
 
 ;;; ============================================================
 ;;; Backtraces and Frames
@@ -84,17 +74,14 @@ resolve-debugger-thread)."
     (return-from swank-eval-in-frame
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_CODE_PARAMETER"
                                              :details (list :function "swank-eval-in-frame"))))
-  (unless (and package (stringp package) (plusp (length package)))
-    (return-from swank-eval-in-frame
-      (cl-tron-mcp/resources:make-error-with-hint "INVALID_PACKAGE_PARAMETER"
-                                             :details (list :function "swank-eval-in-frame"))))
   (unless (and (integerp frame-index) (>= frame-index 0))
     (return-from swank-eval-in-frame
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_FRAME_INDEX"
                                              :details (list :function "swank-eval-in-frame"))))
   ;; Evaluating in a frame only makes sense in the debugged thread's stack.
-  (send-request `(,(swank-sym "EVAL-STRING-IN-FRAME") ,code ,frame-index ,package)
-                :package package :thread (resolve-debugger-thread nil)))
+  (let ((package (optional-argument package "CL-USER")))
+    (send-request `(,(swank-sym "EVAL-STRING-IN-FRAME") ,code ,frame-index ,package)
+                  :package package :thread (resolve-debugger-thread nil))))
 
 ;;; ============================================================
 ;;; Debugger Operations
@@ -320,11 +307,7 @@ instead of using swank:break directly."
     (return-from swank-completions
       (cl-tron-mcp/resources:make-error-with-hint "INVALID_PREFIX_PARAMETER"
                                              :details (list :function "swank-completions"))))
-  (unless (and package (stringp package) (plusp (length package)))
-    (return-from swank-completions
-      (cl-tron-mcp/resources:make-error-with-hint "INVALID_PACKAGE_PARAMETER"
-                                             :details (list :function "swank-completions"))))
-  (send-request `(,(swank-sym "SIMPLE-COMPLETIONS") ,prefix ,package)
+  (send-request `(,(swank-sym "SIMPLE-COMPLETIONS") ,prefix ,(optional-argument package "CL-USER"))
                 :package "CL-USER" :thread t))
 
 ;;; ============================================================
